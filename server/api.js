@@ -12,7 +12,7 @@ const state = async (c) => game.publicState(await game.refresh(c.participant), c
  * Route flags:
  *   auth: false       — public
  *   participant: true — must be on the whitelist
- *   admin: true       — Telegram ID must be in ADMIN_IDS
+ *   admin: true       — Telegram ID or @username must be in ADMIN_IDS (see game.isAdmin)
  *   dev: true         — only in DEV_MODE
  */
 const routes = [
@@ -123,7 +123,7 @@ export async function handleApi(req, res, url) {
       const tgUser = authenticate(req, url);
       if (!tgUser) return json(res, 401, { error: 'Не вдалося перевірити Telegram-авторизацію' });
       ctx.tgUser = tgUser;
-      ctx.isAdmin = config.adminIds.has(tgUser.id);
+      ctx.isAdmin = await game.isAdmin(tgUser);
       ctx.participant = await game.login(tgUser);
       if (route.admin && !ctx.isAdmin) return json(res, 403, { error: 'Лише для організатора' });
       if (route.participant && !ctx.participant) return json(res, 403, { error: game.DENIED_TEXT });

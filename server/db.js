@@ -73,6 +73,15 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS messages_pair ON messages (giver_id, receiver_id);
   CREATE INDEX IF NOT EXISTS messages_tg ON messages (tg_chat_id, tg_message_id);
 
+  -- Admins listed by @username in ADMIN_IDS: the first Telegram account that opens the app
+  -- with that username is bound to it for good, so a later rename (or someone else taking
+  -- the username) can't move admin rights to another account.
+  CREATE TABLE IF NOT EXISTS admin_bindings (
+    username TEXT PRIMARY KEY,          -- lowercase, without @
+    tg_id    BIGINT NOT NULL,
+    bound_at BIGINT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -85,6 +94,7 @@ const SCHEMA = `
   ALTER TABLE assignments  ENABLE ROW LEVEL SECURITY;
   ALTER TABLE messages     ENABLE ROW LEVEL SECURITY;
   ALTER TABLE settings     ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE admin_bindings ENABLE ROW LEVEL SECURITY;
 `;
 
 const DEFAULT_SETTINGS = {

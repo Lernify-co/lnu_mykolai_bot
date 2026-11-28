@@ -78,7 +78,8 @@ server.listen(config.port, () => {
     console.log('   DEV_MODE увімкнено: відкривай у браузері й обирай користувача. НЕ вмикай у продакшені!');
     if (botEnabled) console.warn('   ⚠️  BOT_TOKEN задано разом із DEV_MODE — будь-хто може видати себе за іншого.');
   }
-  console.log(`   Адміни (Telegram ID): ${[...config.adminIds].join(', ') || '— не задано (ADMIN_IDS)'}`);
+  const admins = [...config.adminIds, ...[...config.adminUsernames].map((u) => '@' + u)];
+  console.log(`   Адміни: ${admins.join(', ') || '— не задано (ADMIN_IDS)'}`);
   if (botEnabled) console.log('   Бот працює через вебхук: після зміни WEBAPP_URL запусти `npm run webhook`.');
   else console.log('   BOT_TOKEN не задано: бот вимкнений, сповіщення виводяться в консоль.');
 });

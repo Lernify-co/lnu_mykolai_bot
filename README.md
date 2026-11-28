@@ -21,7 +21,7 @@ Every command needs `DATABASE_URL` in `.env` (see `.env.example`). For local wor
 2. **Vercel:** import the GitHub repo. Set **Application Preset** to **Other** (`vercel.json` configures the rest). Under **Environment Variables**, add:
    - `DATABASE_URL`: the Supabase string from step 1
    - `BOT_TOKEN`: from @BotFather
-   - `ADMIN_IDS`: the organizer's Telegram ID (@userinfobot shows it)
+   - `ADMIN_IDS`: the organizers, comma-separated: numeric Telegram IDs (@userinfobot shows them) and/or `@usernames`, e.g. `412345678, @oleksa212`. A `@username` admin is bound to the first Telegram account that opens the app with it, so renaming or a reused username can't move admin rights. To re-bind one, run `DELETE FROM admin_bindings WHERE username = 'name';` in Supabase.
    - `WEBAPP_URL`: the project's address, e.g. `https://lnu-mykolai-bot.vercel.app` (you can add it after the first deploy, then redeploy)
 3. **Bot webhook:** put the same `BOT_TOKEN` and `WEBAPP_URL` in your local `.env` and run `npm run webhook` once. It points Telegram at `WEBAPP_URL/api/telegram` (protected by a secret derived from the token) and sets the «Миколай» menu button. Run it again whenever `WEBAPP_URL` changes.
 4. Open the bot, press /start, tap «Миколай», and add the team in the admin tab «Доступ».

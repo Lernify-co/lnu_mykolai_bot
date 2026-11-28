@@ -1,4 +1,4 @@
-# Secrets: never commit
+# Secrets: never commit (.env.local holds Vercel's OIDC token)
 .env
 .env.*
 !.env.example

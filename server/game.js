@@ -1,6 +1,7 @@
 import { sql, now, tx, getSettings, setSetting } from './db.js';
 import { buildCycle, isSingleCycle, chainOrder, removeFromCycle, insertIntoCycle } from './draw.js';
 import { send, broadcast } from './bot.js';
+import { config } from './config.js';
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -124,6 +125,26 @@ export async function login(tgUser) {
     WHERE id = ${p.id}
     RETURNING *`;
   return bound ?? null;
+}
+
+/**
+ * Admin check. ADMIN_IDS may list numeric IDs (checked directly) and @usernames.
+ * A username admin is bound to the Telegram ID that first logs in with it; after that only
+ * that account is admin for it, even if it renames itself or the username gets reused.
+ * Removing the username from ADMIN_IDS revokes it. To re-bind: DELETE FROM admin_bindings WHERE username = '...'.
+ */
+export async function isAdmin(tgUser) {
+  if (config.adminIds.has(tgUser.id)) return true;
+  if (!config.adminUsernames.size) return false;
+  const bound = await sql`SELECT username FROM admin_bindings WHERE tg_id = ${tgUser.id}`;
+  if (bound.some((b) => config.adminUsernames.has(b.username))) return true;
+
+  const username = tgUser.username?.toLowerCase();
+  if (!username || !config.adminUsernames.has(username)) return false;
+  await sql`INSERT INTO admin_bindings (username, tg_id, bound_at) VALUES (${username}, ${tgUser.id}, ${now()})
+            ON CONFLICT (username) DO NOTHING`;
+  const [row] = await sql`SELECT tg_id FROM admin_bindings WHERE username = ${username}`;
+  return row?.tg_id === tgUser.id;
 }
 
 /**
