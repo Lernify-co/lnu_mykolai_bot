@@ -1,0 +1,16 @@
+{
+  "name": "tayemnyi-mykolai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Telegram Mini App «Таємний Миколай» для Студентського уряду ЛНУ — шаблон без залежностей",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
+    "seed": "node --disable-warning=ExperimentalWarning scripts/seed.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  }
+}

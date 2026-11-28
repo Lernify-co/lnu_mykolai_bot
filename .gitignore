@@ -1,0 +1,23 @@
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+
+# Local SQLite database (demo data, WAL files)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# Dependencies / build output
+node_modules/
+.vercel/
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Claude Code local settings
+.claude/settings.local.json
