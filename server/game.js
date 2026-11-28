@@ -1,4 +1,4 @@
-import { db, now, tx, getSettings, setSetting } from './db.js';
+import { sql, now, tx, getSettings, setSetting } from './db.js';
 import { buildCycle, isSingleCycle, chainOrder, removeFromCycle, insertIntoCycle } from './draw.js';
 import { send, broadcast } from './bot.js';
 
@@ -27,50 +27,26 @@ const TEXT = {
   remindWishlist: '🎅 Нагадування від ельфів: твій вішліст ще порожній. Напиши кілька ідей — так твоєму Миколаю буде легше обрати подарунок!',
 };
 
-const sql = {
-  byId: db.prepare('SELECT * FROM participants WHERE id = ?'),
-  byTg: db.prepare('SELECT * FROM participants WHERE tg_id = ?'),
-  byUsername: db.prepare('SELECT * FROM participants WHERE username = ?'),
-  all: db.prepare('SELECT * FROM participants'),
-  bind: db.prepare(`UPDATE participants
-    SET tg_id = ?, tg_username = ?, tg_first_name = COALESCE(?, tg_first_name),
-        tg_last_name = COALESCE(?, tg_last_name), joined_at = COALESCE(joined_at, ?)
-    WHERE id = ?`),
-  insert: db.prepare('INSERT INTO participants (username, tg_id, full_name, created_at) VALUES (?, ?, ?, ?)'),
-  setName: db.prepare('UPDATE participants SET full_name = ? WHERE id = ?'),
-  setNameIfEmpty: db.prepare("UPDATE participants SET full_name = ? WHERE id = ? AND full_name = ''"),
-  setWishlist: db.prepare('UPDATE participants SET wishlist = ?, wishlist_updated_at = ? WHERE id = ?'),
-  setNotified: db.prepare('UPDATE participants SET santa_notified_at = ? WHERE id = ?'),
-  remove: db.prepare('DELETE FROM participants WHERE id = ?'),
+// All queries take an optional `db` so they can run inside a transaction (tx).
+const q = {
+  byId: async (id, db = sql) => (await db`SELECT * FROM participants WHERE id = ${id}`)[0],
+  byTg: async (tgId, db = sql) => (await db`SELECT * FROM participants WHERE tg_id = ${tgId}`)[0],
+  byUsername: async (u, db = sql) => (await db`SELECT * FROM participants WHERE lower(username) = lower(${u})`)[0],
+  all: (db = sql) => db`SELECT * FROM participants ORDER BY id`,
 
-  pairs: db.prepare('SELECT * FROM assignments'),
-  pairByGiver: db.prepare('SELECT * FROM assignments WHERE giver_id = ?'),
-  pairByReceiver: db.prepare('SELECT * FROM assignments WHERE receiver_id = ?'),
-  clearPairs: db.prepare('DELETE FROM assignments'),
-  insertPair: db.prepare('INSERT INTO assignments (giver_id, receiver_id, viewed_at) VALUES (?, ?, ?)'),
-  markViewed: db.prepare('UPDATE assignments SET viewed_at = COALESCE(viewed_at, ?) WHERE giver_id = ?'),
+  pairs: (db = sql) => db`SELECT * FROM assignments`,
+  pairByGiver: async (id, db = sql) => (await db`SELECT * FROM assignments WHERE giver_id = ${id}`)[0],
+  pairByReceiver: async (id, db = sql) => (await db`SELECT * FROM assignments WHERE receiver_id = ${id}`)[0],
 
-  msgById: db.prepare('SELECT * FROM messages WHERE id = ?'),
-  msgInsert: db.prepare(
-    'INSERT INTO messages (giver_id, receiver_id, from_santa, text, created_at) VALUES (?, ?, ?, ?, ?)',
-  ),
-  msgThread: db.prepare('SELECT * FROM messages WHERE giver_id = ? AND receiver_id = ? ORDER BY id'),
-  msgMarkRead: db.prepare(
-    'UPDATE messages SET read_at = ? WHERE giver_id = ? AND receiver_id = ? AND from_santa = ? AND read_at IS NULL',
-  ),
-  msgMarkOneRead: db.prepare('UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?'),
-  msgSetTg: db.prepare('UPDATE messages SET tg_chat_id = ?, tg_message_id = ? WHERE id = ?'),
-  msgByTg: db.prepare('SELECT * FROM messages WHERE tg_chat_id = ? AND tg_message_id = ?'),
-  msgUnreadFromSanta: db.prepare(
-    'SELECT COUNT(*) AS n FROM messages WHERE receiver_id = ? AND from_santa = 1 AND read_at IS NULL',
-  ),
-  msgUnreadFromReceiver: db.prepare(
-    'SELECT COUNT(*) AS n FROM messages WHERE giver_id = ? AND from_santa = 0 AND read_at IS NULL',
-  ),
-  msgClear: db.prepare('DELETE FROM messages'),
-  msgPruneOrphans: db.prepare(`DELETE FROM messages WHERE NOT EXISTS (
-    SELECT 1 FROM assignments a WHERE a.giver_id = messages.giver_id AND a.receiver_id = messages.receiver_id)`),
+  msgInsert: async (giverId, receiverId, fromSanta, text, db = sql) =>
+    (
+      await db`INSERT INTO messages (giver_id, receiver_id, from_santa, text, created_at)
+               VALUES (${giverId}, ${receiverId}, ${fromSanta}, ${text}, ${now()}) RETURNING id`
+    )[0].id,
 };
+
+/** Lock the drawn_at setting row so parallel draws / chain edits can't interleave. */
+const lockGame = async (t) => (await t`SELECT value FROM settings WHERE key = 'drawn_at' FOR UPDATE`)[0]?.value;
 
 // ───────────────────────── helpers ─────────────────────────
 
@@ -97,27 +73,34 @@ export function statusOf(p) {
   return 'ready';
 }
 
-function loadCycle() {
-  return new Map(sql.pairs.all().map((r) => [r.giver_id, r.receiver_id]));
+async function loadCycle(db = sql) {
+  return new Map((await q.pairs(db)).map((r) => [r.giver_id, r.receiver_id]));
 }
 
-/** Replace all assignments with `cycle`, keeping "viewed" for pairs that did not change. */
-function writeCycle(cycle) {
+/** Replace all assignments with `cycle`, keeping "viewed" for pairs that did not change. Call inside tx. */
+async function writeCycle(t, cycle) {
   if (cycle.size && !isSingleCycle(cycle)) throw new Error('Refusing to save: assignments are not a single cycle');
-  const old = new Map(sql.pairs.all().map((r) => [r.giver_id, r]));
-  tx(() => {
-    sql.clearPairs.run();
-    for (const [giver, receiver] of cycle) {
-      const prev = old.get(giver);
-      sql.insertPair.run(giver, receiver, prev && prev.receiver_id === receiver ? prev.viewed_at : null);
-    }
-    sql.msgPruneOrphans.run();
-  });
+  const old = new Map((await q.pairs(t)).map((r) => [r.giver_id, r]));
+  await t`DELETE FROM assignments`;
+  for (const [giver, receiver] of cycle) {
+    const prev = old.get(giver);
+    const viewedAt = prev && prev.receiver_id === receiver ? prev.viewed_at : null;
+    await t`INSERT INTO assignments (giver_id, receiver_id, viewed_at) VALUES (${giver}, ${receiver}, ${viewedAt})`;
+  }
+  await t`DELETE FROM messages WHERE NOT EXISTS (
+            SELECT 1 FROM assignments a WHERE a.giver_id = messages.giver_id AND a.receiver_id = messages.receiver_id)`;
   return [...cycle].filter(([g, r]) => old.get(g)?.receiver_id !== r).map(([g]) => g); // givers with a new receiver
 }
 
-const isDrawn = () => Boolean(getSettings().drawn_at);
-export const refresh = (p) => (p ? sql.byId.get(p.id) : null);
+const isDrawn = async () => Boolean((await getSettings()).drawn_at);
+export const refresh = async (p) => (p ? q.byId(p.id) : null);
+
+async function notify(participantIds, textFor) {
+  for (const id of participantIds) {
+    const p = await q.byId(id);
+    await send(p?.tg_id, textFor(id));
+  }
+}
 
 // ───────────────────────── auth / whitelist ─────────────────────────
 
@@ -126,15 +109,21 @@ export const refresh = (p) => (p ? sql.byId.get(p.id) : null);
  * 1) by Telegram ID (already bound, or whitelisted by ID);
  * 2) by @username, only if that entry is not bound to someone else yet.
  */
-export function login(tgUser) {
-  let p = sql.byTg.get(tgUser.id);
+export async function login(tgUser) {
+  let p = await q.byTg(tgUser.id);
   if (!p && tgUser.username) {
-    const entry = sql.byUsername.get(tgUser.username);
+    const entry = await q.byUsername(tgUser.username);
     if (entry && entry.tg_id == null) p = entry;
   }
   if (!p) return null;
-  sql.bind.run(tgUser.id, tgUser.username ?? null, tgUser.first_name ?? null, tgUser.last_name ?? null, now(), p.id);
-  return sql.byId.get(p.id);
+  const [bound] = await sql`UPDATE participants
+    SET tg_id = ${tgUser.id}, tg_username = ${tgUser.username ?? null},
+        tg_first_name = COALESCE(${tgUser.first_name ?? null}, tg_first_name),
+        tg_last_name = COALESCE(${tgUser.last_name ?? null}, tg_last_name),
+        joined_at = COALESCE(joined_at, ${now()})
+    WHERE id = ${p.id}
+    RETURNING *`;
+  return bound ?? null;
 }
 
 /**
@@ -157,111 +146,124 @@ export function parseWhitelist(text) {
   return { entries, invalid };
 }
 
-export function addToWhitelist(text) {
+export async function addToWhitelist(text) {
   const { entries, invalid } = parseWhitelist(text);
   const added = [];
   const skipped = [];
-  tx(() => {
+  await tx(async (t) => {
     for (const e of entries) {
-      const existing = e.tgId ? sql.byTg.get(e.tgId) : sql.byUsername.get(e.username);
+      const existing = e.tgId ? await q.byTg(e.tgId, t) : await q.byUsername(e.username, t);
       if (existing) {
-        if (e.name) sql.setNameIfEmpty.run(e.name, existing.id);
+        if (e.name) await t`UPDATE participants SET full_name = ${e.name} WHERE id = ${existing.id} AND full_name = ''`;
         skipped.push(e.raw);
         continue;
       }
-      sql.insert.run(e.username ?? null, e.tgId ?? null, e.name, now());
+      await t`INSERT INTO participants (username, tg_id, full_name, created_at)
+              VALUES (${e.username ?? null}, ${e.tgId ?? null}, ${e.name}, ${now()})`;
       added.push(e.raw);
     }
   });
   return { added, skipped, invalid };
 }
 
-export function removeParticipant(id) {
-  const p = sql.byId.get(id);
+export async function removeParticipant(id) {
+  const p = await q.byId(id);
   if (!p) throw new HttpError(404, 'Учасника не знайдено');
-  let changedGivers = [];
-  tx(() => {
-    const cycle = loadCycle();
+  const changedGivers = await tx(async (t) => {
+    await lockGame(t);
+    let changed = [];
+    const cycle = await loadCycle(t);
     if (cycle.has(id)) {
       const next = removeFromCycle(cycle, id);
-      changedGivers = writeCycle(next);
-      if (!next.size) setSetting('drawn_at', '');
+      changed = await writeCycle(t, next);
+      if (!next.size) await setSetting('drawn_at', '', t);
     }
-    sql.remove.run(id);
+    await t`DELETE FROM participants WHERE id = ${id}`;
+    return changed;
   });
-  for (const g of changedGivers) send(sql.byId.get(g)?.tg_id, TEXT.newReceiver);
+  await notify(changedGivers, () => TEXT.newReceiver);
 }
 
 // ───────────────────────── draw ─────────────────────────
 
-export function runDraw(confirm) {
-  if (isDrawn() && confirm !== REDRAW_PHRASE) {
-    throw new HttpError(409, `Жеребкування вже проведено. Для повторного введи «${REDRAW_PHRASE}».`);
-  }
-  const eligible = sql.all.all().filter((p) => p.joined_at);
-  if (eligible.length < 2) throw new HttpError(400, 'Потрібно щонайменше 2 учасники, які зайшли в застосунок');
+export async function runDraw(confirm) {
+  const eligible = await tx(async (t) => {
+    const drawnAt = await lockGame(t);
+    if (drawnAt && confirm !== REDRAW_PHRASE) {
+      throw new HttpError(409, `Жеребкування вже проведено. Для повторного введи «${REDRAW_PHRASE}».`);
+    }
+    const people = (await q.all(t)).filter((p) => p.joined_at);
+    if (people.length < 2) throw new HttpError(400, 'Потрібно щонайменше 2 учасники, які зайшли в застосунок');
 
-  const cycle = buildCycle(eligible.map((p) => p.id));
-  tx(() => {
-    sql.msgClear.run();
-    sql.clearPairs.run();
-    writeCycle(cycle);
-    setSetting('drawn_at', now());
+    const cycle = buildCycle(people.map((p) => p.id));
+    await t`DELETE FROM messages`;
+    await t`DELETE FROM assignments`;
+    await writeCycle(t, cycle);
+    await setSetting('drawn_at', now(), t);
+    return people;
   });
-  broadcast(eligible.map((p) => p.tg_id), TEXT.drawn);
-  return cycle.size;
+  // Awaited on purpose: a serverless function may be frozen as soon as it responds.
+  await broadcast(eligible.map((p) => p.tg_id), TEXT.drawn);
+  return eligible.length;
 }
 
-export function insertIntoChain(id) {
-  const p = sql.byId.get(id);
-  if (!p) throw new HttpError(404, 'Учасника не знайдено');
-  if (!p.joined_at) throw new HttpError(400, 'Учасник ще не заходив у застосунок');
-  if (!isDrawn()) throw new HttpError(400, 'Жеребкування ще не проводилось');
-  const cycle = loadCycle();
-  if (cycle.has(id)) throw new HttpError(400, 'Учасник уже в ланцюжку');
-  const changed = writeCycle(insertIntoCycle(cycle, id));
-  for (const g of changed) send(sql.byId.get(g)?.tg_id, g === id ? TEXT.addedToChain : TEXT.newReceiver);
+export async function insertIntoChain(id) {
+  const changed = await tx(async (t) => {
+    const drawnAt = await lockGame(t);
+    const p = await q.byId(id, t);
+    if (!p) throw new HttpError(404, 'Учасника не знайдено');
+    if (!p.joined_at) throw new HttpError(400, 'Учасник ще не заходив у застосунок');
+    if (!drawnAt) throw new HttpError(400, 'Жеребкування ще не проводилось');
+    const cycle = await loadCycle(t);
+    if (cycle.has(id)) throw new HttpError(400, 'Учасник уже в ланцюжку');
+    return writeCycle(t, insertIntoCycle(cycle, id));
+  });
+  await notify(changed, (g) => (g === id ? TEXT.addedToChain : TEXT.newReceiver));
 }
 
 // ───────────────────────── participant actions ─────────────────────────
 
-export function saveProfile(p, fullName) {
+export async function saveProfile(p, fullName) {
   const name = clean(fullName, LIMITS.name);
   if (name.length < 2) throw new HttpError(400, "Вкажи ім'я та прізвище");
-  sql.setName.run(name, p.id);
+  await sql`UPDATE participants SET full_name = ${name} WHERE id = ${p.id}`;
 }
 
-export function saveWishlist(p, text) {
+export async function saveWishlist(p, text) {
   const wishlist = clean(text, LIMITS.wishlist, { multiline: true });
   if (wishlist === p.wishlist) return;
-  sql.setWishlist.run(wishlist, now(), p.id);
-  if (!isDrawn()) return;
-  const pair = sql.pairByReceiver.get(p.id);
+  await sql`UPDATE participants SET wishlist = ${wishlist}, wishlist_updated_at = ${now()} WHERE id = ${p.id}`;
+  if (!(await isDrawn())) return;
+  const pair = await q.pairByReceiver(p.id);
   if (!pair) return;
   if (p.santa_notified_at && now() - p.santa_notified_at < SANTA_NOTIFY_COOLDOWN_MS) return;
-  sql.setNotified.run(now(), p.id);
-  send(sql.byId.get(pair.giver_id)?.tg_id, TEXT.wishlistUpdated);
+  await sql`UPDATE participants SET santa_notified_at = ${now()} WHERE id = ${p.id}`;
+  await notify([pair.giver_id], () => TEXT.wishlistUpdated);
 }
 
-export function markViewed(p) {
-  sql.markViewed.run(now(), p.id);
+export async function markViewed(p) {
+  await sql`UPDATE assignments SET viewed_at = COALESCE(viewed_at, ${now()}) WHERE giver_id = ${p.id}`;
 }
 
 // ───────────────────────── anonymous chat ─────────────────────────
 
 /** role = who the current user talks to: 'recipient' (I am the Santa) or 'santa' (I am the receiver). */
-function pairFor(p, role) {
+async function pairFor(p, role) {
   const pair =
-    role === 'recipient' ? sql.pairByGiver.get(p.id) : role === 'santa' ? sql.pairByReceiver.get(p.id) : null;
+    role === 'recipient' ? await q.pairByGiver(p.id) : role === 'santa' ? await q.pairByReceiver(p.id) : null;
   if (!pair) throw new HttpError(404, role === 'recipient' ? 'У тебе ще немає підопічного' : 'У тебе ще немає Миколая');
   return pair;
 }
 
-export function thread(p, role) {
-  const pair = pairFor(p, role);
+export async function thread(p, role) {
+  const pair = await pairFor(p, role);
   const iAmSanta = role === 'recipient';
-  sql.msgMarkRead.run(now(), pair.giver_id, pair.receiver_id, iAmSanta ? 0 : 1);
-  return sql.msgThread.all(pair.giver_id, pair.receiver_id).map((m) => ({
+  await sql`UPDATE messages SET read_at = ${now()}
+            WHERE giver_id = ${pair.giver_id} AND receiver_id = ${pair.receiver_id}
+              AND from_santa = ${iAmSanta ? 0 : 1} AND read_at IS NULL`;
+  const rows = await sql`SELECT * FROM messages
+                         WHERE giver_id = ${pair.giver_id} AND receiver_id = ${pair.receiver_id} ORDER BY id`;
+  return rows.map((m) => ({
     id: m.id,
     mine: Boolean(m.from_santa) === iAmSanta,
     text: m.text,
@@ -272,23 +274,23 @@ export function thread(p, role) {
 export async function sendMessage(p, role, text) {
   const body = clean(text, LIMITS.message, { multiline: true });
   if (!body) throw new HttpError(400, 'Порожнє повідомлення');
-  const pair = pairFor(p, role);
-  const { lastInsertRowid } = sql.msgInsert.run(pair.giver_id, pair.receiver_id, role === 'recipient' ? 1 : 0, body, now());
-  await deliver(Number(lastInsertRowid));
+  const pair = await pairFor(p, role);
+  const id = await q.msgInsert(pair.giver_id, pair.receiver_id, role === 'recipient' ? 1 : 0, body);
+  await deliver(id);
   return thread(p, role);
 }
 
 /** Bot relays the message from its own name, so the giver stays anonymous. */
 async function deliver(messageId) {
-  const m = sql.msgById.get(messageId);
-  const giver = sql.byId.get(m.giver_id);
-  const receiver = sql.byId.get(m.receiver_id);
+  const [m] = await sql`SELECT * FROM messages WHERE id = ${messageId}`;
+  const giver = await q.byId(m.giver_id);
+  const receiver = await q.byId(m.receiver_id);
   const to = m.from_santa ? receiver : giver;
   const text = m.from_santa
     ? `🎅 Повідомлення від твого Таємного Миколая:\n\n${m.text}\n\n↩️ Щоб відповісти анонімно — зроби реплай на це повідомлення або відкрий застосунок.`
     : `📨 Відповідь від підопічного (${displayName(receiver)}):\n\n${m.text}\n\n↩️ Реплай на це повідомлення — і бот передасть відповідь, не розкриваючи тебе.`;
   const sent = await send(to?.tg_id, text);
-  if (sent) sql.msgSetTg.run(sent.chatId, sent.messageId, m.id);
+  if (sent) await sql`UPDATE messages SET tg_chat_id = ${sent.chatId}, tg_message_id = ${sent.messageId} WHERE id = ${m.id}`;
 }
 
 /**
@@ -296,29 +298,27 @@ async function deliver(messageId) {
  * Returns null if the reply is not to a relayed message, false if the pair no longer exists.
  */
 export async function relayReply({ fromTgId, replyToMessageId, text }) {
-  const original = sql.msgByTg.get(fromTgId, replyToMessageId);
+  const [original] = await sql`SELECT * FROM messages WHERE tg_chat_id = ${fromTgId} AND tg_message_id = ${replyToMessageId}`;
   if (!original) return null;
-  const pair = sql.pairByGiver.get(original.giver_id);
+  const pair = await q.pairByGiver(original.giver_id);
   if (!pair || pair.receiver_id !== original.receiver_id) return false;
   const body = clean(text, LIMITS.message, { multiline: true });
   if (!body) return false;
-  sql.msgMarkOneRead.run(now(), original.id);
-  const { lastInsertRowid } = sql.msgInsert.run(
+  await sql`UPDATE messages SET read_at = COALESCE(read_at, ${now()}) WHERE id = ${original.id}`;
+  const id = await q.msgInsert(
     original.giver_id,
     original.receiver_id,
     original.from_santa ? 0 : 1, // the replier is the addressee of the original
     body,
-    now(),
   );
-  await deliver(Number(lastInsertRowid));
+  await deliver(id);
   return true;
 }
 
 // ───────────────────────── views ─────────────────────────
 
-export function publicState(p, { isAdmin = false, tgUser = null } = {}) {
-  const s = getSettings();
-  const people = sql.all.all();
+export async function publicState(p, { isAdmin = false, tgUser = null } = {}) {
+  const [s, people] = await Promise.all([getSettings(), q.all()]);
   const drawn = Boolean(s.drawn_at);
   const base = {
     isAdmin,
@@ -352,9 +352,16 @@ export function publicState(p, { isAdmin = false, tgUser = null } = {}) {
     unread: { fromSanta: 0, fromRecipient: 0 },
   };
   if (drawn) {
-    const pair = sql.pairByGiver.get(p.id);
+    const [pair, santaPair, [unread]] = await Promise.all([
+      q.pairByGiver(p.id),
+      q.pairByReceiver(p.id),
+      sql`SELECT
+            COUNT(*) FILTER (WHERE receiver_id = ${p.id} AND from_santa = 1) AS from_santa,
+            COUNT(*) FILTER (WHERE giver_id = ${p.id} AND from_santa = 0) AS from_recipient
+          FROM messages WHERE read_at IS NULL`,
+    ]);
     if (pair) {
-      const r = sql.byId.get(pair.receiver_id);
+      const r = people.find((x) => x.id === pair.receiver_id);
       state.inChain = true;
       state.recipient = {
         name: displayName(r),
@@ -365,20 +372,16 @@ export function publicState(p, { isAdmin = false, tgUser = null } = {}) {
         viewed: Boolean(pair.viewed_at),
       };
     }
-    state.hasSanta = Boolean(sql.pairByReceiver.get(p.id));
-    state.unread = {
-      fromSanta: sql.msgUnreadFromSanta.get(p.id).n,
-      fromRecipient: sql.msgUnreadFromReceiver.get(p.id).n,
-    };
+    state.hasSanta = Boolean(santaPair);
+    state.unread = { fromSanta: unread.from_santa, fromRecipient: unread.from_recipient };
   }
   return state;
 }
 
-export function adminState() {
-  const s = getSettings();
-  const people = sql.all.all();
-  const cycle = loadCycle();
-  const viewed = new Map(sql.pairs.all().map((r) => [r.giver_id, r.viewed_at]));
+export async function adminState() {
+  const [s, people, pairRows] = await Promise.all([getSettings(), q.all(), q.pairs()]);
+  const cycle = new Map(pairRows.map((r) => [r.giver_id, r.receiver_id]));
+  const viewed = new Map(pairRows.map((r) => [r.giver_id, r.viewed_at]));
   const byId = new Map(people.map((p) => [p.id, p]));
   const brief = (p) => ({ id: p.id, name: displayName(p), username: handleOf(p) });
 
@@ -419,26 +422,26 @@ export function adminState() {
   };
 }
 
-export function updateSettings(body) {
+export async function updateSettings(body) {
   for (const key of ['budget', 'exchange', 'place', 'notes']) {
-    if (typeof body[key] === 'string') setSetting(key, clean(body[key], LIMITS.setting, { multiline: key === 'notes' }));
+    if (typeof body[key] === 'string') await setSetting(key, clean(body[key], LIMITS.setting, { multiline: key === 'notes' }));
   }
   if (body.theme !== undefined) {
     if (!THEMES.includes(body.theme)) throw new HttpError(400, 'Невідома тема');
-    setSetting('theme', body.theme);
+    await setSetting('theme', body.theme);
   }
 }
 
 /** Bot reminder to everyone who joined but still has an empty wishlist. */
 export async function remindNoWishlist() {
-  const targets = sql.all.all().filter((p) => p.tg_id && statusOf(p) === 'no_wishlist');
+  const targets = (await q.all()).filter((p) => p.tg_id && statusOf(p) === 'no_wishlist');
   let sent = 0;
   for (const p of targets) if (await send(p.tg_id, TEXT.remindWishlist)) sent++;
   return { total: targets.length, sent };
 }
 
-export function pairsCsv() {
-  const { pairs } = adminState();
+export async function pairsCsv() {
+  const { pairs } = await adminState();
   const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const rows = [['Хто дарує', 'Username', 'Кому дарує', 'Username', 'Переглянув']];
   for (const p of pairs) {
@@ -454,8 +457,8 @@ export function pairsCsv() {
 }
 
 /** DEV_MODE only: lets you open the app in a browser "as" any participant. */
-export function devUsers() {
-  return sql.all.all().map((p) => ({
+export async function devUsers() {
+  return (await q.all()).map((p) => ({
     id: p.tg_id ?? 900000 + p.id,
     username: handleOf(p),
     name: displayName(p),

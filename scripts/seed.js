@@ -1,8 +1,14 @@
 // Fills the local database with fictional demo participants (DEV ONLY).
 //   npm run seed            — add demo people (keeps existing)
 //   npm run seed -- --reset — wipe everything first
-// Delete the data/ folder before going to production.
-import { db, now, setSetting } from '../server/db.js';
+// Never run it against the production database: it adds fake people to the game.
+import { sql, now, setSetting, ensureSchema } from '../server/db.js';
+import { config } from '../server/config.js';
+
+if (!config.devMode) {
+  console.error('Seed only runs in DEV_MODE (no BOT_TOKEN, or DEV_MODE=1). It would add fake people to the real game.');
+  process.exit(1);
+}
 
 const reset = process.argv.includes('--reset');
 
@@ -24,18 +30,23 @@ const PEOPLE = [
   [null, 'khrystyna_lev', 'Христина Левицька', ''],
 ];
 
+await ensureSchema();
 if (reset) {
-  db.exec('DELETE FROM messages; DELETE FROM assignments; DELETE FROM participants;');
-  setSetting('drawn_at', '');
+  await sql`DELETE FROM messages`;
+  await sql`DELETE FROM assignments`;
+  await sql`DELETE FROM participants`;
+  await setSetting('drawn_at', '');
 }
-
-const insert = db.prepare(`INSERT OR IGNORE INTO participants
-  (username, tg_id, full_name, tg_username, wishlist, wishlist_updated_at, joined_at, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 
 let added = 0;
 for (const [tgId, username, name, wishlist] of PEOPLE) {
   const t = now();
-  added += insert.run(username, tgId, name, tgId ? username : null, wishlist, wishlist ? t : null, tgId ? t : null, t).changes;
+  const rows = await sql`INSERT INTO participants
+      (username, tg_id, full_name, tg_username, wishlist, wishlist_updated_at, joined_at, created_at)
+    VALUES (${username}, ${tgId}, ${name}, ${tgId ? username : null}, ${wishlist},
+            ${wishlist ? t : null}, ${tgId ? t : null}, ${t})
+    ON CONFLICT DO NOTHING RETURNING id`;
+  added += rows.length;
 }
 console.log(`Seeded ${added} demo participants${reset ? ' (after reset)' : ''}. Admin in DEV_MODE: tg id 1001 (Олена Коваль).`);
+await sql.end();

@@ -1,11 +1,12 @@
 import { config } from './config.js';
 import { authenticate } from './auth.js';
-import { botEnabled } from './bot.js';
+import { botEnabled, handleUpdate } from './bot.js';
+import { ensureSchema } from './db.js';
 import * as game from './game.js';
 
 const { HttpError } = game;
 
-const state = (c) => game.publicState(game.refresh(c.participant), c);
+const state = async (c) => game.publicState(await game.refresh(c.participant), c);
 
 /**
  * Route flags:
@@ -16,21 +17,23 @@ const state = (c) => game.publicState(game.refresh(c.participant), c);
  */
 const routes = [
   { method: 'GET', path: '/api/config', auth: false, handler: () => ({ devMode: config.devMode, bot: botEnabled }) },
-  { method: 'GET', path: '/api/dev/users', auth: false, dev: true, handler: () => ({ users: game.devUsers() }) },
+  { method: 'GET', path: '/api/dev/users', auth: false, dev: true, handler: async () => ({ users: await game.devUsers() }) },
+  // Telegram bot webhook (set it with `npm run webhook`). Checked by the secret header, not initData.
+  { method: 'POST', path: '/api/telegram', auth: false, telegram: true, handler: (c) => telegramUpdate(c) },
 
   { method: 'GET', path: '/api/me', handler: state },
   {
     method: 'POST', path: '/api/me/profile', participant: true,
-    handler: (c) => (game.saveProfile(c.participant, c.body.fullName), state(c)),
+    handler: async (c) => (await game.saveProfile(c.participant, c.body.fullName), state(c)),
   },
   {
     method: 'PUT', path: '/api/me/wishlist', participant: true,
-    handler: (c) => (game.saveWishlist(c.participant, c.body.wishlist), state(c)),
+    handler: async (c) => (await game.saveWishlist(c.participant, c.body.wishlist), state(c)),
   },
-  { method: 'POST', path: '/api/me/viewed', participant: true, handler: (c) => (game.markViewed(c.participant), { ok: true }) },
+  { method: 'POST', path: '/api/me/viewed', participant: true, handler: async (c) => (await game.markViewed(c.participant), { ok: true }) },
   {
     method: 'GET', path: '/api/messages/:role', participant: true,
-    handler: (c) => ({ messages: game.thread(c.participant, c.params.role) }),
+    handler: async (c) => ({ messages: await game.thread(c.participant, c.params.role) }),
   },
   {
     method: 'POST', path: '/api/messages/:role', participant: true,
@@ -40,34 +43,47 @@ const routes = [
   { method: 'GET', path: '/api/admin/state', admin: true, handler: () => game.adminState() },
   {
     method: 'POST', path: '/api/admin/whitelist', admin: true,
-    handler: (c) => ({ result: game.addToWhitelist(c.body.text), state: game.adminState() }),
+    handler: async (c) => ({ result: await game.addToWhitelist(c.body.text), state: await game.adminState() }),
   },
   {
     method: 'DELETE', path: '/api/admin/participants/:id', admin: true,
-    handler: (c) => (game.removeParticipant(Number(c.params.id)), game.adminState()),
+    handler: async (c) => (await game.removeParticipant(Number(c.params.id)), game.adminState()),
   },
-  { method: 'POST', path: '/api/admin/draw', admin: true, handler: (c) => (game.runDraw(c.body.confirm), game.adminState()) },
+  { method: 'POST', path: '/api/admin/draw', admin: true, handler: async (c) => (await game.runDraw(c.body.confirm), game.adminState()) },
   {
     method: 'POST', path: '/api/admin/chain/:id', admin: true,
-    handler: (c) => (game.insertIntoChain(Number(c.params.id)), game.adminState()),
+    handler: async (c) => (await game.insertIntoChain(Number(c.params.id)), game.adminState()),
   },
   {
     method: 'POST', path: '/api/admin/remind', admin: true,
-    handler: async () => ({ result: await game.remindNoWishlist(), state: game.adminState() }),
+    handler: async () => ({ result: await game.remindNoWishlist(), state: await game.adminState() }),
   },
-  { method: 'PUT', path: '/api/admin/settings', admin: true, handler: (c) => (game.updateSettings(c.body), game.adminState()) },
+  { method: 'PUT', path: '/api/admin/settings', admin: true, handler: async (c) => (await game.updateSettings(c.body), game.adminState()) },
   {
     method: 'GET', path: '/api/admin/pairs.csv', admin: true,
-    handler: (c) => {
+    handler: async (c) => {
+      const csv = await game.pairsCsv();
       c.res.writeHead(200, {
         'content-type': 'text/csv; charset=utf-8',
         'content-disposition': 'attachment; filename="mykolai-pairs.csv"',
         'cache-control': 'no-store',
       });
-      c.res.end(game.pairsCsv());
+      c.res.end(csv);
     },
   },
 ];
+
+async function telegramUpdate(c) {
+  const secret = c.req.headers['x-telegram-bot-api-secret-token'];
+  if (!config.webhookSecret || secret !== config.webhookSecret) throw new HttpError(401, 'Bad webhook secret');
+  try {
+    await handleUpdate(c.body, { onReply: game.relayReply });
+  } catch (err) {
+    // Answer 200 anyway: otherwise Telegram keeps re-sending the same update.
+    console.error('[bot] update failed:', err);
+  }
+  return { ok: true };
+}
 
 const compiled = routes.map((r) => ({
   ...r,
@@ -101,17 +117,18 @@ export async function handleApi(req, res, url) {
     const route = compiled.find((r) => r.method === req.method && (match = url.pathname.match(r.regex)));
     if (!route || (route.dev && !config.devMode)) return json(res, 404, { error: 'Not found' });
 
+    await ensureSchema();
     const ctx = { req, res, url, params: match.groups || {}, body: {}, participant: null, isAdmin: false, tgUser: null };
     if (route.auth !== false) {
       const tgUser = authenticate(req, url);
       if (!tgUser) return json(res, 401, { error: 'Не вдалося перевірити Telegram-авторизацію' });
       ctx.tgUser = tgUser;
       ctx.isAdmin = config.adminIds.has(tgUser.id);
-      ctx.participant = game.login(tgUser);
+      ctx.participant = await game.login(tgUser);
       if (route.admin && !ctx.isAdmin) return json(res, 403, { error: 'Лише для організатора' });
       if (route.participant && !ctx.participant) return json(res, 403, { error: game.DENIED_TEXT });
     }
-    if (['POST', 'PUT', 'PATCH'].includes(req.method)) ctx.body = await readJson(req);
+    if (['POST', 'PUT', 'PATCH'].includes(req.method)) ctx.body = await readJson(req, route.telegram ? 1024 * 1024 : undefined);
 
     const result = await route.handler(ctx);
     if (!res.headersSent) json(res, 200, result ?? { ok: true });

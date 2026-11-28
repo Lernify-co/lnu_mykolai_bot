@@ -1,35 +1,38 @@
 # Таємний Миколай: Telegram Mini App
 
-Secret Santa for the ЛНУ Student Government (20–50 people). It's a Telegram Mini App plus a small bot that sends notifications and relays the anonymous chat. It has **no dependencies**: Node ≥ 22.13 with the built-in `node:sqlite`, `node:http` and `fetch`.
+Secret Santa for the ЛНУ Student Government (20–50 people). It's a Telegram Mini App plus a small bot that sends notifications and relays the anonymous chat. It runs on **Vercel** (static `public/` + one serverless function) with a **Supabase** Postgres database. The bot receives messages by **webhook**, so nothing has to run 24/7. The only dependency is the `postgres` driver.
 
 ```
-npm run seed      # fictional demo participants (dev only; add -- --reset to wipe)
+npm install
+npm run seed      # fictional demo participants (DEV_MODE only; add -- --reset to wipe)
 npm start         # http://localhost:3000
-npm test          # draw-algorithm tests
+npm test          # draw-algorithm and initData tests
+npm run webhook   # point the bot at WEBAPP_URL/api/telegram and set the menu button
 ```
+
+Every command needs `DATABASE_URL` in `.env` (see `.env.example`). For local work, use a separate Supabase project or a local Postgres, not the production database.
 
 - `http://localhost:3000/?demo=pre|post|new|denied` is a demo that runs with no backend
 - `http://localhost:3000/`: without `BOT_TOKEN` the server runs in **DEV_MODE**, so you can pick which participant to log in as. In DEV_MODE the admin is Telegram ID 1001.
 
-## Adding the bot later
+## Deploying (Vercel + Supabase)
 
-1. Create a bot in @BotFather and copy the token.
-2. `cp .env.example .env`, then fill in `BOT_TOKEN`, `WEBAPP_URL` (a public **HTTPS** address) and `ADMIN_IDS` (the organizer's Telegram ID; @userinfobot shows it).
-3. In @BotFather → *Bot Settings → Configure Mini App*, set the same URL (optional: the server also sets the menu button by itself).
-4. `npm run start`. For local testing over HTTPS, use `cloudflared tunnel --url http://localhost:3000` or ngrok.
-5. **Before production**, delete `data/` (it holds the demo data) and make sure `DEV_MODE` is not enabled.
+1. **Supabase:** create a project in **Central EU (Frankfurt)**, the same region as the Vercel function (`fra1` in `vercel.json`), and save the database password. In **Connect**, copy the **Transaction pooler** connection string (port 6543) and put your password into it. The tables are created automatically on the first request.
+2. **Vercel:** import the GitHub repo. Set **Application Preset** to **Other** (`vercel.json` configures the rest). Under **Environment Variables**, add:
+   - `DATABASE_URL`: the Supabase string from step 1
+   - `BOT_TOKEN`: from @BotFather
+   - `ADMIN_IDS`: the organizer's Telegram ID (@userinfobot shows it)
+   - `WEBAPP_URL`: the project's address, e.g. `https://lnu-mykolai-bot.vercel.app` (you can add it after the first deploy, then redeploy)
+3. **Bot webhook:** put the same `BOT_TOKEN` and `WEBAPP_URL` in your local `.env` and run `npm run webhook` once. It points Telegram at `WEBAPP_URL/api/telegram` (protected by a secret derived from the token) and sets the «Миколай» menu button. Run it again whenever `WEBAPP_URL` changes.
+4. Open the bot, press /start, tap «Миколай», and add the team in the admin tab «Доступ».
 
-**Deploying with Docker** (any VPS, Fly.io, Railway, and similar):
+`GET /healthz` returns `ok`. In production (`BOT_TOKEN` set, `DEV_MODE` not set) you can't open the app as someone else, and `npm run seed` refuses to run.
 
-```
-docker build -t mykolai .
-docker run -d --name mykolai -p 3000:3000 -v mykolai-data:/data \
-  -e BOT_TOKEN=... -e WEBAPP_URL=https://your-domain -e ADMIN_IDS=123456789 mykolai
-```
-
-Put it behind HTTPS (Caddy, nginx, or the platform's TLS). `GET /healthz` returns `ok`. In production (`DEV_MODE=0`) you can't open the app as someone else.
-
-The bot uses long polling, so it doesn't need a webhook. If a participant never pressed /start in the bot, Telegram won't let the bot message them. The app asks for permission (`requestWriteAccess`) the first time it opens.
+Notes:
+- Vercel shuts the function down when idle. That's fine: Telegram's webhook and the Mini App's requests wake it, and the first request after a pause takes about a second longer.
+- Only one place can receive the bot's updates at a time. If you run `npm run webhook` with a local ngrok URL for testing, run it again with the Vercel URL afterwards.
+- If a participant never pressed /start in the bot, Telegram won't let the bot message them. The app asks for permission (`requestWriteAccess`) the first time it opens.
+- The tables live in Supabase's `public` schema with row-level security enabled and no policies, so Supabase's REST API can't read them. The app connects to Postgres directly.
 
 ## How it maps to the spec
 
@@ -59,8 +62,10 @@ Extras that help in real life:
 ## Structure
 
 ```
-server/  index.js (HTTP + static)  api.js (routes)  game.js (logic)  draw.js (algorithm)
-         auth.js (initData HMAC check)  bot.js (Bot API, console stub without a token)  db.js (SQLite)
+api/     index.js (Vercel function: all /api/* and /healthz)
+server/  index.js (local HTTP + static)  api.js (routes)  game.js (logic)  draw.js (algorithm)
+         auth.js (initData HMAC check)  bot.js (Bot API + webhook, console stub without a token)  db.js (Postgres)
+scripts/ seed.js (demo data)  set-webhook.js (npm run webhook)
 public/  index.html  css/app.css (all styles and color tokens)
          js/app.js (UI)  js/icons.js (icons + illustrations)  js/api.js (HTTP)  js/demo.js (demo with no backend)
 ```

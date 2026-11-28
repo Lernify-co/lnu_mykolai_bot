@@ -1,7 +1,7 @@
 import { config } from './config.js';
 
 /**
- * Tiny Telegram Bot API client (no dependencies, long polling).
+ * Tiny Telegram Bot API client (no dependencies). Updates arrive by webhook (POST /api/telegram).
  * Without BOT_TOKEN every outgoing message is printed to the console instead,
  * so the whole app works locally before the bot exists.
  */
@@ -48,7 +48,7 @@ export async function send(chatId, text, { button = true } = {}) {
   }
 }
 
-/** Sequential send, ~20 msg/s — well under Telegram's 30 msg/s limit. */
+/** Sequential send, ~20 msg/s, well under Telegram's 30 msg/s limit. */
 export async function broadcast(chatIds, text) {
   for (const id of chatIds) {
     await send(id, text);
@@ -56,37 +56,30 @@ export async function broadcast(chatIds, text) {
   }
 }
 
-export function startBot({ onReply }) {
-  if (!botEnabled) {
-    console.log('[bot] BOT_TOKEN не задано — бот вимкнений, сповіщення виводяться в консоль.');
-    return;
-  }
-  (async () => {
-    const me = await call('getMe');
-    console.log(`[bot] @${me.username} запущено (long polling)`);
-    await call('deleteWebhook', { drop_pending_updates: false });
-    if (openAppKeyboard()) {
-      await call('setChatMenuButton', {
-        menu_button: { type: 'web_app', text: 'Миколай', web_app: { url: config.webAppUrl } },
-      }).catch((e) => console.warn('[bot] setChatMenuButton:', e.message));
-    } else {
-      console.warn('[bot] WEBAPP_URL не задано або не HTTPS — кнопка відкриття Mini App не показуватиметься.');
-    }
+/**
+ * Points Telegram at our webhook and sets the chat menu button. Run once after each
+ * deploy that changes WEBAPP_URL: `npm run webhook`.
+ */
+export async function setupWebhook() {
+  if (!botEnabled) throw new Error('BOT_TOKEN не задано');
+  if (!config.webAppUrl.startsWith('https://')) throw new Error('WEBAPP_URL має бути публічною HTTPS-адресою');
+  const me = await call('getMe');
+  const url = `${config.webAppUrl}/api/telegram`;
+  await call('setWebhook', {
+    url,
+    secret_token: config.webhookSecret,
+    allowed_updates: ['message'],
+    max_connections: 10,
+  });
+  await call('setChatMenuButton', {
+    menu_button: { type: 'web_app', text: 'Миколай', web_app: { url: config.webAppUrl } },
+  });
+  return { bot: me.username, url, info: await call('getWebhookInfo') };
+}
 
-    let offset = 0;
-    for (;;) {
-      try {
-        const updates = await call('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
-        for (const u of updates) {
-          offset = u.update_id + 1;
-          await handleMessage(u.message, onReply).catch((e) => console.warn('[bot] handler error:', e.message));
-        }
-      } catch (err) {
-        console.warn('[bot] polling error:', err.message);
-        await sleep(3000);
-      }
-    }
-  })().catch((err) => console.error('[bot] failed to start:', err.message));
+/** Handles one update that Telegram POSTed to /api/telegram. */
+export async function handleUpdate(update, { onReply }) {
+  await handleMessage(update?.message, onReply);
 }
 
 async function handleMessage(msg, onReply) {

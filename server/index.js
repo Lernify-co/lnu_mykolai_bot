@@ -3,8 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { config } from './config.js';
 import { handleApi } from './api.js';
-import { startBot, botEnabled } from './bot.js';
-import { relayReply } from './game.js';
+import { botEnabled } from './bot.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -80,6 +79,7 @@ server.listen(config.port, () => {
     if (botEnabled) console.warn('   ⚠️  BOT_TOKEN задано разом із DEV_MODE — будь-хто може видати себе за іншого.');
   }
   console.log(`   Адміни (Telegram ID): ${[...config.adminIds].join(', ') || '— не задано (ADMIN_IDS)'}`);
+  if (botEnabled) console.log('   Бот працює через вебхук: після зміни WEBAPP_URL запусти `npm run webhook`.');
+  else console.log('   BOT_TOKEN не задано: бот вимкнений, сповіщення виводяться в консоль.');
 });
 
-startBot({ onReply: relayReply });

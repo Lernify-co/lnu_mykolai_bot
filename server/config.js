@@ -1,4 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
 import { resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -30,9 +31,12 @@ export const config = {
   root: ROOT,
   port: Number(env.PORT) || 3000,
   botToken,
-  webAppUrl: (env.WEBAPP_URL || '').trim(),
+  webAppUrl: (env.WEBAPP_URL || '').trim().replace(/\/+$/, ''),
   adminIds: new Set(idList(env.ADMIN_IDS)),
-  dbPath: resolve(ROOT, env.DB_PATH || 'data/mykolai.db'),
+  databaseUrl: (env.DATABASE_URL || env.POSTGRES_URL || '').trim(),
+  // Telegram sends this in X-Telegram-Bot-Api-Secret-Token so the webhook can't be faked.
+  // Derived from the bot token, so there is nothing extra to configure.
+  webhookSecret: botToken ? createHmac('sha256', 'mykolai-webhook').update(botToken).digest('hex') : '',
   devMode: flag(env.DEV_MODE, !botToken),
   initDataMaxAge: Number(env.INIT_DATA_MAX_AGE) || 86400,
 };

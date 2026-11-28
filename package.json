@@ -2,15 +2,19 @@
   "name": "tayemnyi-mykolai",
   "version": "0.1.0",
   "private": true,
-  "description": "Telegram Mini App «Таємний Миколай» для Студентського уряду ЛНУ — шаблон без залежностей",
+  "description": "Telegram Mini App «Таємний Миколай» для Студентського уряду ЛНУ (Vercel + Supabase)",
   "type": "module",
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22"
   },
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning server/index.js",
-    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
-    "seed": "node --disable-warning=ExperimentalWarning scripts/seed.js",
-    "test": "node --disable-warning=ExperimentalWarning --test"
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "seed": "node scripts/seed.js",
+    "webhook": "node scripts/set-webhook.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "postgres": "^3.4.9"
   }
 }
